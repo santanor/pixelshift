@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -86,24 +87,36 @@ def run(root, checkout):
     (dirs["HERMES_WEBAPP_DIST"] / "index.html").write_text("<!doctype html><title>Fixture</title>")
     shutil.copytree(PACKAGE, home / "plugins" / PACKAGE.name)
     (home / "models_dev_cache.json").write_text(json.dumps({"offline-check": {"models": {}}}))
-    entered, release = threading.Event(), threading.Event()
-    stage = 0
+    barriers = {board: (threading.Event(), threading.Event()) for board in (OTHER, BOARD)}
+    titles = {board: f"Inert local acceptance check {secrets.token_hex(8)}" for board in barriers}
+    provider_cards: dict[str, str] = {}
 
     def reply(request):
-        nonlocal stage
-        if any(message.get("role") == "tool" for message in request.get("messages", [])):
+        messages = request["body"].get("messages", [])
+        if any(message.get("role") == "tool" for message in messages):
             return Text("Done")
-        if stage == 0:
-            stage += 1
+        for board, (entered, release) in barriers.items():
+            header = rf"^# Kanban task (t_[0-9a-f]{{8}}): {re.escape(titles[board])}$"
+            for message in messages:
+                content = message.get("content")
+                if message.get("role") == "user" and isinstance(content, str):
+                    match = re.search(header, content, re.MULTILINE)
+                    if match:
+                        break
+            else:
+                continue
+            if entered.is_set():
+                return Error(500, "Repeated fixture opening request")
+            provider_cards[board] = match[1]
             entered.set()
             if not release.wait(50):
                 return Error(500, "Fixture barrier expired")
             return ToolCall("kanban_complete", {"summary": "Inert fixture finished"})
-        return Text("Done")
+        return Error(500, "No matching fixture worker in opening request")
 
-    def card(board, *, assignee: str | None = "default"):
+    def card(board, *, assignee: str | None = "default") -> str:
         with contextlib.closing(connect(board=board)) as conn:
-            return kb.create_task(conn, title="Inert local acceptance check", assignee=assignee,
+            return kb.create_task(conn, title=titles[board] if assignee else "Inert queued fixture", assignee=assignee,
                                   workspace_kind="dir", workspace_path=str(root / "work"),
                                   completion_contract="local-only", max_runtime_seconds=75, max_retries=1)
 
@@ -165,23 +178,63 @@ def run(root, checkout):
                         assert r.headers["cache-control"] == "private, no-store"
                         return r.json()
 
+                    def kanban_get(path, board):
+                        r = browser.get("/api/plugins/kanban" + path, params={"board": board})
+                        assert r.status_code == 200, (path, board, r.status_code)
+                        return r.json()
+
+                    def held_worker(board, task_id):
+                        entered, _ = barriers[board]
+                        assert entered.wait(35), f"{board}/{task_id} never reached the loopback provider"
+                        assert provider_cards[board] == task_id, (board, task_id, provider_cards[board])
+                        first = last = None
+
+                        def published_and_bound():
+                            nonlocal first, last
+                            details = kanban_get(f"/tasks/{task_id}", board)
+                            task = details["task"]
+                            run_id, lock = task["current_run_id"], task["claim_lock"]
+                            run, = details["runs"]  # A retry cannot satisfy the opening barrier.
+                            events = [e for e in details["events"] if (e["task_id"], e["run_id"]) == (task_id, run_id)]
+                            bindings = [e["payload"] for e in events if e["kind"] == "worker_bound"]
+                            managed_pid = bindings[0]["pid"] if len(bindings) == 1 else None
+                            dispatcher_pid = run["worker_pid"]
+                            active = kanban_get("/workers/active", board)["workers"]
+                            published = any((row["task_id"], row["run_id"], row["claim_lock"], row["worker_pid"])
+                                            == (task_id, run_id, lock, dispatcher_pid) for row in active)
+                            last = (board, task_id, run_id, task["status"], run["status"], published,
+                                    dispatcher_pid, managed_pid)
+                            if first is None:
+                                first = last
+                            assert (run["task_id"], run["id"]) == (task_id, run_id), last
+                            assert task["status"] == run["status"] == "running" and run["ended_at"] is None, last
+                            assert not any(e["kind"] == "worker_result" for e in events), last
+                            return (published and isinstance(lock, str) and bool(lock) and run["claim_lock"] == lock
+                                    and type(dispatcher_pid) is int and dispatcher_pid > 0
+                                    and type(managed_pid) is int and managed_pid > 0
+                                    and bindings[0]["claim_lock"] == lock)
+
+                        try:
+                            wait_for(published_and_bound, "Exact held execution did not publish and bind", seconds=8)
+                        finally:
+                            print("Fixture readiness (board/card/run/task/run/published/dispatcher/managed): "
+                                  f"first={first}, last={last}", flush=True)
+                        return last
+
                     assert status(BOARD, queued) == "ready" and snapshot() == IDLE
                     print("PASS: stock sign-in unlocked the mounted route; queued card absent", flush=True)
                     foreign = card(OTHER)
-                    assert entered.wait(35), "Unselected managed worker never reached loopback provider"
-                    assert status(OTHER, foreign) == "running" and snapshot() == IDLE
-                    release.set()
+                    foreign_ready = held_worker(OTHER, foreign)
+                    assert snapshot() == IDLE, foreign_ready
+                    barriers[OTHER][1].set()
                     wait_for(lambda: status(OTHER, foreign) == "done", "Unselected worker did not finish")
                     print("PASS: executing unselected-board worker absent", flush=True)
-                    entered.clear()
-                    release.clear()
-                    stage = 0
                     selected = card(BOARD)
-                    assert entered.wait(35), "Selected managed worker never reached loopback provider"
+                    selected_ready = held_worker(BOARD, selected)
                     active = snapshot()
-                    assert status(BOARD, selected) == "running" and active == LIVE, active
+                    assert status(BOARD, selected) == "running" and active == LIVE, (active, selected_ready)
                     print("PASS: exactly one managed parent at slot 0 during selected-board provider barrier", flush=True)
-                    release.set()
+                    barriers[BOARD][1].set()
                     wait_for(lambda: status(BOARD, selected) == "done", "Selected worker did not finish")
                     assert snapshot() == IDLE and status(BOARD, queued) == "ready"
                     assert browser.post("/auth/logout", headers={"Origin": ORIGIN}).status_code == 302
@@ -194,7 +247,8 @@ def run(root, checkout):
                     print(line.rstrip(), file=sys.stderr)
                 raise
             finally:
-                release.set()
+                for _, release in barriers.values():
+                    release.set()
                 if owner.poll() is None:
                     owner.terminate()
                 try:

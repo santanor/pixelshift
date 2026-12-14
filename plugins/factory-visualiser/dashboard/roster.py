@@ -67,11 +67,14 @@ async def snapshot(board: str, read_board: BoardRead, read_owner: OwnerRead) -> 
             return unavailable()
         if not rows:
             # The dispatcher may not have published a worker row for an open claim.
-            board_view = await read_board("/board", board=board)
-            running = _single([lane for lane in _rows(board_view, "columns")
-                               if lane["name"] == "running"])
-            if _rows(running, "tasks"):
-                return unavailable()
+            # The first board response may join a read that predates /workers/active.
+            # Stock coalesces only in-flight reads, so confirm after it completes.
+            for _ in range(2):
+                board_view = await read_board("/board", board=board)
+                running = _single([lane for lane in _rows(board_view, "columns")
+                                   if lane["name"] == "running"])
+                if _rows(running, "tasks"):
+                    return unavailable()
             return {"version": 1, "state": "idle", "workers": []}
         claim = rows[0]
         task_id, run_id, lock = claim["task_id"], claim["run_id"], claim["claim_lock"]

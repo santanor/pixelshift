@@ -94,6 +94,29 @@ class SnapshotTest(unittest.IsolatedAsyncioTestCase):
                     "version": 1, "state": expected, "workers": [],
                 })
 
+    async def test_stale_empty_running_lane_cannot_confirm_idle(self):
+        from roster import snapshot
+
+        lanes = iter(([], [{"id": "t_0123abcd"}]))
+        reads = []
+
+        async def board(path, **params):
+            self.assertEqual(params, {"board": "factory-test"})
+            reads.append(path)
+            if path == "/workers/active":
+                return {"workers": [], "count": 0}
+            self.assertEqual(path, "/board")
+            # First response joined an in-flight read before the claim opened.
+            return {"columns": [{"name": "running", "tasks": next(lanes)}]}
+
+        async def owner(sid, request):
+            self.fail("An unpublished claim must not be queried at the owner")
+
+        self.assertEqual(await snapshot("factory-test", board, owner), {
+            "version": 1, "state": "indeterminate", "workers": [],
+        })
+        self.assertEqual(reads, ["/workers/active", "/board", "/board"])
+
     async def test_dispatcher_pid_must_match_the_exact_run_on_both_reads(self):
         from roster import snapshot
 
