@@ -124,9 +124,11 @@ async def owner_status(rpc: Callable[..., Awaitable[dict]], profile: str, epoch:
     generations: set[int] = set()
     ref = {"profile_id": profile, "session_id": sid}
     for event in _rows(replay, "events"):
-        if (event.get("type"), event.get("session_id"), event.get("authority_epoch")) != (
-            "session.info", sid, epoch,
-        ) or "pending" not in event.get("payload", {}):
+        if (
+            (event.get("type"), event.get("session_id"), event.get("authority_epoch")) != ("session.info", sid, epoch)
+            or type(event.get("authority_epoch")) is not int
+            or "pending" not in event.get("payload", {})
+        ):
             continue
         for row in _rows(event["payload"], "pending"):
             if row.get("input_id") != request_id:
@@ -140,6 +142,7 @@ async def owner_status(rpc: Callable[..., Awaitable[dict]], profile: str, epoch:
                 continue
             generation = row["execution_generation"]
             if (type(generation) is not int or generation < 1
+                    or type(event.get("execution_generation")) is not int
                     or (event.get("admission_id"), event.get("execution_generation")) != (aid, generation)):
                 return "unknown"
             generations.add(generation)

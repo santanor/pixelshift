@@ -183,6 +183,14 @@ class SnapshotTest(unittest.IsolatedAsyncioTestCase):
             return answer
 
         self.assertEqual(await roster.owner_status(rpc, profile, 2, sid, request_id), "started")
+        for field, malformed in (("authority_epoch", 2.0), ("execution_generation", True)):
+            with self.subTest(field=field):
+                original = event[field]
+                event[field] = malformed
+                try:
+                    self.assertEqual(await roster.owner_status(rpc, profile, 2, sid, request_id), "unknown")
+                finally:
+                    event[field] = original
         answer["authority_epoch"] = 3
         self.assertEqual(await roster.owner_status(rpc, profile, 2, sid, request_id), "unknown")
         answer["authority_epoch"] = 2
