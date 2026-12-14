@@ -15,7 +15,7 @@ class SnapshotTest(unittest.IsolatedAsyncioTestCase):
         request_id = "kanban:" + json.dumps(["factory-test", "t_0123abcd", 7], separators=(",", ":"))
         session_id = "local-" + "a" * 32
         ref = {"profile_id": "/private/owner", "session_id": session_id}
-        claim = {"task_id": "t_0123abcd", "run_id": 7, "claim_lock": "private-lock"}
+        claim = {"task_id": "t_0123abcd", "run_id": 7, "claim_lock": "private-lock", "worker_pid": 41}
         binding = dict(id=7, status="running", ended_at=None, **claim)
         card = {
             "task": {"id": claim["task_id"], "status": "running", "current_run_id": 7, "claim_lock": claim["claim_lock"]},
@@ -68,6 +68,75 @@ class SnapshotTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await snapshot("factory-test", ambiguous, owner), unclear)
 
+    async def test_empty_active_workers_requires_confirmed_empty_selected_running_lane(self):
+        from roster import snapshot
+
+        async def owner(sid, request):
+            self.fail("Owner must not be queried without an active worker")
+
+        for label, columns, expected in (
+            ("only queued", [{"name": "ready", "tasks": [{"id": "t_0123abcd"}]},
+                             {"name": "running", "tasks": []}], "idle"),
+            ("open claim", [{"name": "running", "tasks": [{"id": "t_0123abcd"}]}], "indeterminate"),
+            ("missing lane", [], "indeterminate"),
+            ("malformed lane", [{"name": "running", "tasks": {}}], "indeterminate"),
+            ("duplicate lane", [{"name": "running", "tasks": []}] * 2, "indeterminate"),
+        ):
+            with self.subTest(label):
+                async def board(path, **params):
+                    self.assertEqual(params, {"board": "factory-test"})
+                    if path == "/workers/active":
+                        return {"workers": [], "count": 0}
+                    self.assertEqual(path, "/board")
+                    return {"columns": columns}
+
+                self.assertEqual(await snapshot("factory-test", board, owner), {
+                    "version": 1, "state": expected, "workers": [],
+                })
+
+    async def test_dispatcher_pid_must_match_the_exact_run_on_both_reads(self):
+        from roster import snapshot
+
+        claim = {"task_id": "t_0123abcd", "run_id": 7, "claim_lock": "lock", "worker_pid": 41}
+        run = dict(id=7, status="running", ended_at=None, **claim)
+        card = {
+            "task": {"id": claim["task_id"], "status": "running", "current_run_id": 7, "claim_lock": "lock"},
+            "runs": [run],
+            "events": [
+                dict(kind="owner_admitted", payload={"request_id": 'kanban:["factory-test","t_0123abcd",7]',
+                                                     "session_id": "local-" + "a" * 32}, **claim),
+                dict(kind="worker_bound", payload={"claim_lock": "lock", "pid": 42}, **claim),
+            ],
+        }
+
+        async def owner(sid, request):
+            return "started"
+
+        for label, active_pid, latest_pid, first_run_pid, last_run_pid in (
+            ("missing", None, None, 41, 41),
+            ("zero", 0, 0, 0, 0),
+            ("negative", -1, -1, -1, -1),
+            ("boolean", True, True, 1, 1),
+            ("wrong first run", 41, 41, 43, 41),
+            ("wrong last run", 41, 41, 41, 43),
+            ("non-integer last run", 41, 41, 41, 41.0),
+            ("non-integer last active", 41, 41.0, 41, 41),
+        ):
+            with self.subTest(label):
+                active_pids = iter((active_pid, latest_pid))
+                run_pids = iter((first_run_pid, last_run_pid))
+
+                async def board(path, **params):
+                    if path == "/workers/active":
+                        pid = next(active_pids)
+                        row = dict(claim, worker_pid=pid)
+                        if pid is None:
+                            del row["worker_pid"]
+                        return {"workers": [row], "count": 1}
+                    return dict(card, runs=[dict(run, worker_pid=next(run_pids))])
+
+                self.assertEqual((await snapshot("factory-test", board, owner))["state"], "indeterminate")
+
     async def test_owner_requires_exact_request_current_epoch_and_fresh_receipt(self):
         import roster
         self.assertTrue(hasattr(roster, "owner_status"), "No exact owner evidence reader is implemented")
@@ -96,6 +165,40 @@ class SnapshotTest(unittest.IsolatedAsyncioTestCase):
         answer["authority_epoch"] = 2
         self.assertEqual(await roster.owner_status(rpc, profile, 2, sid, request_id + "x"), "unknown")
 
+
+    async def test_exact_run_worker_result_overrides_started_receipt(self):
+        from roster import snapshot
+
+        claim = {"task_id": "t_0123abcd", "run_id": 7, "claim_lock": "lock", "worker_pid": 41}
+        card = {
+            "task": {"id": claim["task_id"], "status": "running", "current_run_id": 7, "claim_lock": "lock"},
+            "runs": [dict(id=7, status="running", ended_at=None, **claim)],
+        }
+        events = [
+            dict(kind="owner_admitted", payload={"request_id": 'kanban:["factory-test","t_0123abcd",7]',
+                                                 "session_id": "local-" + "a" * 32}, **claim),
+            dict(kind="worker_bound", payload={"claim_lock": "lock", "pid": 42}, **claim),
+        ]
+        result = dict(kind="worker_result", payload={"claim_lock": "lock", "pid": 42, "exit_code": 0}, **claim)
+
+        async def owner(sid, request):
+            return "started"
+
+        for label, first, last, expected in (
+            ("prior run", dict(result, run_id=6), dict(result, run_id=6), "live"),
+            ("already terminal", result, result, "indeterminate"),
+            ("became terminal", None, result, "indeterminate"),
+        ):
+            with self.subTest(label):
+                results = iter((first, last))
+
+                async def board(path, **params):
+                    if path == "/workers/active":
+                        return {"workers": [claim], "count": 1}
+                    event = next(results)
+                    return dict(card, events=[*events, event] if event else events)
+
+                self.assertEqual((await snapshot("factory-test", board, owner))["state"], expected)
 
     async def test_roster_change_while_reading_owner_is_indeterminate(self):
         from roster import snapshot

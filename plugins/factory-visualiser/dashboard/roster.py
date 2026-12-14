@@ -22,7 +22,8 @@ def _single(rows: list[dict]) -> dict:
     return rows[0]
 
 
-def _binding(board: str, task_id: str, run_id: int, lock: str, details: dict) -> tuple[str, str]:
+def _binding(board: str, task_id: str, run_id: int, lock: str,
+             worker_pid: int, details: dict) -> tuple[str, str]:
     task = details["task"]
     if (task["id"], task["status"], task["current_run_id"], task["claim_lock"]) != (
         task_id, "running", run_id, lock,
@@ -33,8 +34,13 @@ def _binding(board: str, task_id: str, run_id: int, lock: str, details: dict) ->
         task_id, "running", None, lock,
     ) or type(run["id"]) is not int:
         raise ValueError("Run changed")
+    # Stock worker_bound records the managed PID, not this dispatcher PID.
+    if type(run["worker_pid"]) is not int or run["worker_pid"] != worker_pid:
+        raise ValueError("Dispatcher PID changed")
     events = [row for row in _rows(details, "events")
               if row["task_id"] == task_id and type(row["run_id"]) is int and row["run_id"] == run_id]
+    if any(row["kind"] == "worker_result" for row in events):
+        raise ValueError("Managed worker already finished")
     admitted = _single([row for row in events if row["kind"] == "owner_admitted"])["payload"]
     bound = _single([row for row in events if row["kind"] == "worker_bound"])["payload"]
     if bound["claim_lock"] != lock or type(bound["pid"]) is not int or bound["pid"] <= 0:
@@ -60,6 +66,12 @@ async def snapshot(board: str, read_board: BoardRead, read_owner: OwnerRead) -> 
         if type(active["count"]) is not int or active["count"] != len(rows) or len(rows) > 1:
             return unavailable()
         if not rows:
+            # The dispatcher may not have published a worker row for an open claim.
+            board_view = await read_board("/board", board=board)
+            running = _single([lane for lane in _rows(board_view, "columns")
+                               if lane["name"] == "running"])
+            if _rows(running, "tasks"):
+                return unavailable()
             return {"version": 1, "state": "idle", "workers": []}
         claim = rows[0]
         task_id, run_id, lock = claim["task_id"], claim["run_id"], claim["claim_lock"]
@@ -67,12 +79,15 @@ async def snapshot(board: str, read_board: BoardRead, read_owner: OwnerRead) -> 
             return unavailable()
         if not isinstance(lock, str) or not lock:
             return unavailable()
+        worker_pid = claim["worker_pid"]
+        if type(worker_pid) is not int or worker_pid <= 0:
+            return unavailable()
         path = f"/tasks/{task_id}"
-        sid, request = _binding(board, task_id, run_id, lock, await read_board(path, board=board))
+        sid, request = _binding(board, task_id, run_id, lock, worker_pid, await read_board(path, board=board))
         status = await read_owner(sid, request)
         if status not in {"started", "terminal", "queued"}:
             return unavailable()
-        if (sid, request) != _binding(board, task_id, run_id, lock, await read_board(path, board=board)):
+        if (sid, request) != _binding(board, task_id, run_id, lock, worker_pid, await read_board(path, board=board)):
             return unavailable()
         # A stable task does not imply a stable roster: another worker may have
         # appeared during the owner read. Ignore volatile heartbeat fields.
@@ -80,8 +95,9 @@ async def snapshot(board: str, read_board: BoardRead, read_owner: OwnerRead) -> 
         row = _single(_rows(latest, "workers"))
         if (type(latest["count"]) is not int or latest["count"] != 1
                 or type(row["run_id"]) is not int
-                or (row["task_id"], row["run_id"], row["claim_lock"], row.get("worker_pid"))
-                != (task_id, run_id, lock, claim.get("worker_pid"))):
+                or type(row["worker_pid"]) is not int
+                or (row["task_id"], row["run_id"], row["claim_lock"], row["worker_pid"])
+                != (task_id, run_id, lock, worker_pid)):
             return unavailable()
         if status in {"terminal", "queued"}:
             return {"version": 1, "state": "idle", "workers": []}
